@@ -1,202 +1,207 @@
 #!/usr/bin/env python3
-# Mgrep rolling restart controller
+# Restart the local mgrep daemon when its dictionary is outdated or it has failed.
 #
-# Runs as a cron job to restart mgrep daemons on two nodes when the dictionary file is updated.
+# Runs from cron on every mgrep node. All nodes run the same script and have the
+# same role: each one only ever restarts itself, and a lock in Redis lets one
+# node do so at a time.
 #
-# Logic:
-# 1. The master node detects an updated dictionary (based on Redis timestamps).
-# 2. The master waits for the slave node to restart first.
-# 3. The slave notifies the master via Redis Pub/Sub when its restart is complete.
-# 4. The master restarts mgrep and updates the restart timestamp in Redis.
+# 1. Compare the time the local mgrep began starting with the time ncbo_cron
+#    finished writing the dictionary (mgrep_dict_refresh_stamp in Redis). A failed
+#    mgrep is always restarted.
+# 2. Take the lock. If another node has it, leave it for the next cron run.
+# 3. Query the peer nodes. If one doesn't answer, leave it for the next cron run.
+# 4. Restart mgrep, query it, and release the lock. If mgrep doesn't come back,
+#    keep the lock until it expires and exit with an error.
 #
 # Author: Alex Skrenchuk
 
 import argparse
 import os
 import socket
+import subprocess
 import sys
 import time
 import uuid
 from datetime import datetime
-from subprocess import run
 
 import redis
-from redis.exceptions import ConnectionError, TimeoutError, RedisError
 
 HOSTNAME = socket.gethostname()
 
-# Redis keys
-K_LAST_RESTART = "last_mgrep_restart_stamp"     # written by this script (epoch)
-K_DICT_REFRESH = "mgrep_dict_refresh_stamp"     # written by Ruby process
-
-PUBSUB_CHANNEL = "mgrep_restart-channel"
+DICT_REFRESH_KEY = "mgrep_dict_refresh_stamp"  # written by ncbo_annotator
 LOCK_KEY = "mgrep_restart_lock"
-RUN_KEY_FMT = "mgrep_restart_runlock:{host}"
 
+# Has to outlast "systemctl restart", which the unit allows about 15 minutes
+LOCK_TTL = 1200
+
+# Delete the lock only if it is still ours
 UNLOCK_LUA = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('DEL', KEYS[1])
-else
-  return 0
 end
+return 0
 """
 
-def log(msg, verbose):
-    if verbose:
-        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-        print(f"{ts} [{HOSTNAME}] {msg}")
 
-def parse_ts(val) -> int:
-    """Accept epoch or Ruby-style 'YYYY-MM-DD HH:MM:SS -0700' timestamps."""
-    if val is None:
-        raise ValueError("missing timestamp")
-    if isinstance(val, bytes):
-        val = val.decode("utf-8", errors="strict")
-    s = str(val).strip()
+class RestartError(Exception):
+    """A failure that somebody has to look at."""
 
+
+def log(msg):
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{HOSTNAME}] {msg}", flush=True)
+
+
+def parse_stamp(value):
+    """Epoch seconds from an epoch or a Ruby 'YYYY-MM-DD HH:MM:SS -0700' string."""
     try:
-        return int(float(s))  # epoch
-    except (ValueError, TypeError):
-        pass
-
-    try:
-        dt = datetime.strptime(s, "%Y-%m-%d %H:%M:%S %z")
-        return int(dt.timestamp())
+        return float(value)
     except ValueError:
-        raise ValueError(f"unsupported timestamp format: {s!r}")
-
-def redis_time_seconds(r: redis.Redis) -> int:
-    secs, _ = r.time()
-    return int(secs)
-
-def acquire_lock(r, key, token, ttl, verbose) -> bool:
-    ok = r.set(key, token, nx=True, ex=ttl)
-    if ok:
-        log("acquired lock", verbose)
-    return bool(ok)
-
-def safe_release_lock(r, key, token, verbose):
-    try:
-        r.eval(UNLOCK_LUA, 1, key, token)
-        log("released lock", verbose)
-    except RedisError:
-        log("lock release failed (TTL will clear it)", verbose)
-
-def ensure_single_run_per_host(r, ttl, verbose):
-    run_key = RUN_KEY_FMT.format(host=HOSTNAME)
-    if not r.set(run_key, "1", nx=True, ex=ttl):
-        raise SystemExit("another instance appears to be running on this host")
-    return run_key
-
-def delete_key_quiet(r, key):
-    try:
-        r.delete(key)
-    except RedisError:
         pass
+    try:
+        return datetime.strptime(value.strip(), "%Y-%m-%d %H:%M:%S %z").timestamp()
+    except ValueError:
+        raise RestartError(f"can't read {DICT_REFRESH_KEY}: {value!r}") from None
 
-def main():
-    ap = argparse.ArgumentParser(description="Mgrep rolling restart controller")
+
+def service_status(service):
+    """(state, epoch seconds at which the service last began starting)"""
+    out = subprocess.run(
+        ["systemctl", "show", service, "--timestamp=unix",
+         "-p", "ActiveState", "-p", "InactiveExitTimestamp"],
+        check=True, capture_output=True, text=True).stdout
+    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    started = props.get("InactiveExitTimestamp", "").lstrip("@")
+    return props.get("ActiveState"), float(started) if started else None
+
+
+def mgrep_answers(host, port, timeout=10):
+    """True if mgrep replies to a query. An open port alone doesn't prove that."""
+    deadline = time.monotonic() + timeout
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            # "AY0" is a valid request for both mgrep 4.0.2 and the date-versioned releases
+            sock.sendall(b"AY0INIT\n")
+            reply = b""
+            # The reply is a banner, then any matches, then an empty line
+            while not reply.endswith(b"\n\n"):
+                sock.settimeout(max(deadline - time.monotonic(), 0.001))
+                data = sock.recv(4096)
+                if not data:
+                    return False
+                reply += data
+            return reply.startswith(b"mgrep\n")
+    except OSError:
+        return False
+
+
+def wait_for_mgrep(port, attempts=6, delay=5):
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(delay)
+        if mgrep_answers("localhost", port):
+            return True
+    return False
+
+
+def restart_reason(r, args):
+    """Why mgrep needs a restart, or None if it doesn't"""
+    state, started = service_status(args.service)
+    if state == "failed":
+        return f"{args.service} has failed"
+    if state != "active" or started is None:
+        # Stopped on purpose, or still loading a dictionary
+        log(f"{args.service} is {state}; leaving it alone")
+        return None
+
+    refreshed_raw = r.get(DICT_REFRESH_KEY)
+    if refreshed_raw is None:
+        log(f"{DICT_REFRESH_KEY} is not set; nothing to do")
+        return None
+
+    if started > parse_stamp(refreshed_raw):
+        if args.verbose:
+            log("mgrep is running with the current dictionary")
+        return None
+
+    return f"dictionary was updated at {refreshed_raw}, after mgrep started"
+
+
+def peers_ready(args):
+    if not args.peer:
+        log("no peers configured; restarting without checking them")
+        return True
+    # Several attempts, because a node that is merely slow may be the last one serving
+    if not wait_for_mgrep(args.mgrep_port):
+        log("local mgrep isn't answering, so restarting it takes nothing away")
+        return True
+    down = [peer for peer in args.peer if not mgrep_answers(peer, args.mgrep_port)]
+    if down:
+        log(f"not restarting: no answer from {', '.join(down)}")
+    return not down
+
+
+def restart(args, reason):
+    log(f"restarting {args.service}: {reason}")
+    try:
+        # Returns once mgrep has loaded the dictionary and gone into the background
+        subprocess.run(["systemctl", "restart", args.service],
+                       check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as e:
+        raise RestartError(f"restart failed: {e.stderr.strip()}") from None
+    if not wait_for_mgrep(args.mgrep_port):
+        raise RestartError(f"{args.service} restarted but doesn't answer queries")
+    log("restart complete")
+
+
+def release_lock(r, token):
+    try:
+        r.eval(UNLOCK_LUA, 1, LOCK_KEY, token)
+    except redis.RedisError as e:
+        log(f"couldn't release the lock, it will expire on its own: {e}")
+
+
+def run(r, args):
+    if not args.force and not restart_reason(r, args):
+        return
+
+    token = f"{HOSTNAME}:{os.getpid()}:{uuid.uuid4()}"
+    if not r.set(LOCK_KEY, token, nx=True, ex=LOCK_TTL):
+        log(f"restart lock is held by {r.get(LOCK_KEY)}; trying again next run")
+        return
+
+    # An earlier run on this node may have restarted mgrep since the first check
+    reason = "forced" if args.force else restart_reason(r, args)
+    if reason and peers_ready(args):
+        # Not in a "finally": if this raises, the lock has to stay in place so
+        # that no other node restarts while this one is down
+        restart(args, reason)
+    release_lock(r, token)
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description="Restart mgrep when its dictionary is outdated")
     ap.add_argument("-r", "--redis-host", default="localhost")
     ap.add_argument("-p", "--redis-port", type=int, default=6379)
-    ap.add_argument("-v", "--verbose", action="store_true")
-    ap.add_argument("-f", "--force", action="store_true", help="force restart regardless of timestamps")
-    ap.add_argument("-m", "--master", action="store_true", help="master waits for slave restart first")
+    ap.add_argument("-P", "--peer", action="append", default=[], metavar="HOST",
+                    help="mgrep node that has to answer before this one restarts (repeatable)")
+    ap.add_argument("--mgrep-port", type=int, default=55555)
     ap.add_argument("-s", "--service", default="mgrep.service", help="systemd unit to restart")
-    ap.add_argument("--lock-ttl", type=int, default=300)
-    ap.add_argument("--run-ttl", type=int, default=600)
-    ap.add_argument("--wait-seconds", type=int, default=650)
-    args = ap.parse_args()
+    ap.add_argument("-f", "--force", action="store_true",
+                    help="restart even if the dictionary is current; still checks the peers")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    return ap.parse_args(argv)
 
-    r = redis.Redis(host=args.redis_host, port=args.redis_port, decode_responses=True)
 
-    run_key = None
+def main():
+    args = parse_args()
+    r = redis.Redis(host=args.redis_host, port=args.redis_port, decode_responses=True,
+                    socket_timeout=10, socket_connect_timeout=10)
     try:
-        run_key = ensure_single_run_per_host(r, ttl=args.run_ttl, verbose=args.verbose)
+        run(r, args)
+    except (RestartError, redis.RedisError, subprocess.CalledProcessError) as e:
+        log(f"ERROR: {e}")
+        sys.exit(1)
 
-        try:
-            last_raw = r.get(K_LAST_RESTART)
-            refresh_raw = r.get(K_DICT_REFRESH)
-        except (ConnectionError, TimeoutError) as e:
-            raise SystemExit(f"ERROR: Redis unavailable: {e}")
-
-        # --- Decision logic ---
-        if args.force:
-            log("force flag set; proceeding to restart", args.verbose)
-            should_restart = True
-        elif refresh_raw is None:
-            log("mgrep_dict_refresh_stamp missing; performing initial restart", args.verbose)
-            should_restart = True
-        elif last_raw is None:
-            log("last_mgrep_restart_stamp missing; skipping restart for now", args.verbose)
-            return
-        else:
-            # Parse timestamps
-            try:
-                last_i = int(last_raw)
-            except (ValueError, TypeError):
-                last_i = parse_ts(last_raw)
-            try:
-                refresh_i = parse_ts(refresh_raw)
-            except ValueError as e:
-                sys.exit(f"ERROR: bad mgrep_dict_refresh_stamp: {e}")
-
-            log(f"{K_LAST_RESTART} = {last_raw}", args.verbose)
-            log(f"{K_DICT_REFRESH} = {refresh_raw}", args.verbose)
-
-            should_restart = (last_i < refresh_i)
-
-        if not should_restart:
-            log("new dictionary file is NOT detected", args.verbose)
-            return
-
-        log("dictionary update detected (or initial/force); preparing to restart", args.verbose)
-        # --- Pub/Sub setup ---
-        p = r.pubsub(ignore_subscribe_messages=True)
-        p.subscribe("mgrep_restart-channel")
-
-        try:
-            if args.master:
-                deadline = time.monotonic() + args.wait_seconds
-                while time.monotonic() < deadline:
-                    msg = p.get_message()
-                    if msg:
-                        log("received slave completion message", args.verbose)
-                        break
-                    time.sleep(1)
-                else:
-                    log("no slave message before timeout; proceeding", args.verbose)
-            else:
-                time.sleep(10)  # give master head start
-
-            token = f"{HOSTNAME}:{os.getpid()}:{uuid.uuid4()}"
-            if not acquire_lock(r, LOCK_KEY, token, ttl=args.lock_ttl, verbose=args.verbose):
-                log("waiting for lock", args.verbose)
-                lock_deadline = time.monotonic() + args.lock_ttl
-                while time.monotonic() < lock_deadline:
-                    time.sleep(1)
-                    if acquire_lock(r, LOCK_KEY, token, ttl=args.lock_ttl, verbose=args.verbose):
-                        break
-                else:
-                    raise SystemExit("ERROR: could not acquire lock")
-
-            try:
-                log(f"restarting service {args.service}", args.verbose)
-                run(["systemctl", "restart", args.service], check=True, capture_output=True, text=True)
-                now_i = redis_time_seconds(r)
-                r.set(K_LAST_RESTART, str(now_i))
-                time.sleep(10)
-                r.publish(PUBSUB_CHANNEL, "done")
-                log("restart complete", args.verbose)
-            finally:
-                safe_release_lock(r, LOCK_KEY, token, args.verbose)
-        finally:
-            try:
-                p.close()
-            except Exception:
-                pass
-    finally:
-        if run_key:
-            delete_key_quiet(r, run_key)
 
 if __name__ == "__main__":
     main()
