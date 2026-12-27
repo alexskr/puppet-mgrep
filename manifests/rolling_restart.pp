@@ -1,8 +1,12 @@
 # @summary Restarts mgrep, one node at a time, when its dictionary was updated
 #
 # @param redis_host
-#   Redis holding the dictionary timestamp and the restart lock
+#   Redis holding the dictionary timestamp, which is only read
 # @param redis_port
+#   Port of that Redis
+# @param lock_redis_host
+#   Redis for the restart lock, the same one for all nodes
+# @param lock_redis_port
 #   Port of that Redis
 # @param mgrep_port
 #   Port mgrep listens on, here and on the peers
@@ -19,6 +23,8 @@
 class mgrep::rolling_restart (
   Stdlib::Host $redis_host        = 'localhost',
   Stdlib::Port $redis_port        = 6379,
+  Stdlib::Host $lock_redis_host   = $redis_host,
+  Stdlib::Port $lock_redis_port   = $redis_port,
   Stdlib::Port $mgrep_port        = 55555,
   Array[Stdlib::Host] $peers      = [],
   Optional[Boolean] $primary_node = undef,
@@ -41,7 +47,9 @@ class mgrep::rolling_restart (
   }
 
   $peer_flags = $peers.map |$peer| { "-P ${peer} " }.join
-  $cron_content = "${cron_string} root /opt/mgrep/bin/rolling-restart -r ${redis_host} -p ${redis_port} --mgrep-port ${mgrep_port} ${peer_flags}${verbose_flag}\n"
+  $redis_flags = "-r ${redis_host} -p ${redis_port} --lock-redis-host ${lock_redis_host} --lock-redis-port ${lock_redis_port}"
+  $mgrep_flags = "--mgrep-port ${mgrep_port} ${peer_flags}"
+  $cron_content = "${cron_string} root /opt/mgrep/bin/rolling-restart ${redis_flags} ${mgrep_flags}${verbose_flag}\n"
 
   file { '/etc/cron.d/mgrep-rolling-restart':
     mode    => '0644',

@@ -3,7 +3,8 @@
 #
 # Runs from cron on every mgrep node. All nodes run the same script and have the
 # same role: each one only ever restarts itself, and a lock in Redis lets one
-# node do so at a time.
+# node do so at a time. The lock can live in another Redis than the dictionary
+# timestamp, which is only read: every write makes Redis save its whole dataset.
 #
 # 1. Compare the time the local mgrep began starting with the time ncbo_cron
 #    finished writing the dictionary (mgrep_dict_refresh_stamp in Redis). A failed
@@ -153,20 +154,20 @@ def restart(args, reason):
     log("restart complete")
 
 
-def release_lock(r, token):
+def release_lock(lock_redis, token):
     try:
-        r.eval(UNLOCK_LUA, 1, LOCK_KEY, token)
+        lock_redis.eval(UNLOCK_LUA, 1, LOCK_KEY, token)
     except redis.RedisError as e:
         log(f"couldn't release the lock, it will expire on its own: {e}")
 
 
-def run(r, args):
+def run(r, lock_redis, args):
     if not args.force and not restart_reason(r, args):
         return
 
     token = f"{HOSTNAME}:{os.getpid()}:{uuid.uuid4()}"
-    if not r.set(LOCK_KEY, token, nx=True, ex=LOCK_TTL):
-        log(f"restart lock is held by {r.get(LOCK_KEY)}; trying again next run")
+    if not lock_redis.set(LOCK_KEY, token, nx=True, ex=LOCK_TTL):
+        log(f"restart lock is held by {lock_redis.get(LOCK_KEY)}; trying again next run")
         return
 
     # An earlier run on this node may have restarted mgrep since the first check
@@ -175,13 +176,16 @@ def run(r, args):
         # Not in a "finally": if this raises, the lock has to stay in place so
         # that no other node restarts while this one is down
         restart(args, reason)
-    release_lock(r, token)
+    release_lock(lock_redis, token)
 
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Restart mgrep when its dictionary is outdated")
-    ap.add_argument("-r", "--redis-host", default="localhost")
+    ap.add_argument("-r", "--redis-host", default="localhost",
+                    help="Redis holding the dictionary timestamp")
     ap.add_argument("-p", "--redis-port", type=int, default=6379)
+    ap.add_argument("--lock-redis-host", help="Redis for the restart lock (default: --redis-host)")
+    ap.add_argument("--lock-redis-port", type=int, help="default: --redis-port")
     ap.add_argument("-P", "--peer", action="append", default=[], metavar="HOST",
                     help="mgrep node that has to answer before this one restarts (repeatable)")
     ap.add_argument("--mgrep-port", type=int, default=55555)
@@ -192,12 +196,18 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
+def connect(host, port):
+    return redis.Redis(host=host, port=port, decode_responses=True,
+                       socket_timeout=10, socket_connect_timeout=10)
+
+
 def main():
     args = parse_args()
-    r = redis.Redis(host=args.redis_host, port=args.redis_port, decode_responses=True,
-                    socket_timeout=10, socket_connect_timeout=10)
+    r = connect(args.redis_host, args.redis_port)
+    lock_redis = connect(args.lock_redis_host or args.redis_host,
+                         args.lock_redis_port or args.redis_port)
     try:
-        run(r, args)
+        run(r, lock_redis, args)
     except (RestartError, redis.RedisError, subprocess.CalledProcessError) as e:
         log(f"ERROR: {e}")
         sys.exit(1)

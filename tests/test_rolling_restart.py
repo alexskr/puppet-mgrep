@@ -46,6 +46,7 @@ class FakeRedis:
 class RunTest(unittest.TestCase):
     def setUp(self):
         self.redis = FakeRedis(mgrep_dict_refresh_stamp=REFRESHED)
+        self.lock_redis = FakeRedis()
         self.status = ("active", REFRESHED_EPOCH - 60)
         self.answering = {"localhost", "peer"}
         self.restarts = 0
@@ -66,18 +67,19 @@ class RunTest(unittest.TestCase):
 
     def fake_restart(self, cmd, **_kwargs):
         self.assertEqual(cmd, ["systemctl", "restart", "mgrep.service"])
-        self.assertIn(rr.LOCK_KEY, self.redis.data)
+        self.assertIn(rr.LOCK_KEY, self.lock_redis.data)
         self.restarts += 1
         if self.restart_error:
             raise self.restart_error
         self.status = ("active", REFRESHED_EPOCH + 60)
 
     def run_script(self, *argv):
-        rr.run(self.redis, rr.parse_args(["-P", "peer", *argv]))
+        rr.run(self.redis, self.lock_redis, rr.parse_args(["-P", "peer", *argv]))
 
     def assert_result(self, restarts, locked=False):
         self.assertEqual(self.restarts, restarts)
-        self.assertEqual(rr.LOCK_KEY in self.redis.data, locked)
+        self.assertEqual(rr.LOCK_KEY in self.lock_redis.data, locked)
+        self.assertNotIn(rr.LOCK_KEY, self.redis.data)
 
     def test_restarts_once_when_dictionary_is_newer(self):
         self.run_script()
@@ -116,10 +118,10 @@ class RunTest(unittest.TestCase):
         self.assert_result(restarts=1)
 
     def test_lock_held_by_other_node(self):
-        self.redis.data[rr.LOCK_KEY] = "other"
+        self.lock_redis.data[rr.LOCK_KEY] = "other"
         self.run_script()
         self.assert_result(restarts=0, locked=True)
-        self.assertEqual(self.redis.data[rr.LOCK_KEY], "other")
+        self.assertEqual(self.lock_redis.data[rr.LOCK_KEY], "other")
 
     def test_peer_down(self):
         self.answering = {"localhost"}
