@@ -8,7 +8,7 @@
 #
 # 1. Compare the time the local mgrep began starting with the time ncbo_cron
 #    finished writing the dictionary (mgrep_dict_refresh_stamp in Redis). A failed
-#    mgrep is always restarted.
+#    mgrep is always restarted. A stopped one is started after the next update.
 # 2. Take the lock. If another node has it, leave it for the next cron run.
 # 3. Query the peer nodes. If one doesn't answer, leave it for the next cron run.
 # 4. Restart mgrep, query it, and release the lock. If mgrep doesn't come back,
@@ -109,8 +109,9 @@ def restart_reason(r, args):
     state, started = service_status(args.service)
     if state == "failed":
         return f"{args.service} has failed"
-    if state != "active" or started is None:
-        # Stopped on purpose, or still loading a dictionary
+    # mgrep that can't load its dictionary exits in a way systemd takes for a clean
+    # stop, so "inactive" has to be started again once there is a new dictionary
+    if state not in ("active", "inactive"):
         log(f"{args.service} is {state}; leaving it alone")
         return None
 
@@ -119,8 +120,13 @@ def restart_reason(r, args):
         log(f"{DICT_REFRESH_KEY} is not set; nothing to do")
         return None
 
-    if started > parse_stamp(refreshed_raw):
-        if args.verbose:
+    refreshed = parse_stamp(refreshed_raw)
+    if started is None:
+        return f"{args.service} hasn't been started since boot"
+    if started > refreshed:
+        if state == "inactive":
+            log(f"{args.service} is stopped; it will be started after the next dictionary update")
+        elif args.verbose:
             log("mgrep is running with the current dictionary")
         return None
 

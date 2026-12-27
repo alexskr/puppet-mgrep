@@ -106,11 +106,29 @@ class RunTest(unittest.TestCase):
         self.run_script()
         self.assert_result(restarts=0)
 
-    def test_service_not_active(self):
-        for state in ("inactive", "activating"):
+    def test_starting_or_stopping_service_is_left_alone(self):
+        for state in ("activating", "deactivating"):
             self.status = (state, REFRESHED_EPOCH - 60)
             self.run_script()
         self.assert_result(restarts=0)
+
+    def test_stopped_service_is_started_after_a_dictionary_update(self):
+        # How mgrep ends up when it couldn't load the previous dictionary
+        self.status = ("inactive", REFRESHED_EPOCH - 60)
+        self.answering = {"peer"}
+        with self.assertRaisesRegex(rr.RestartError, "doesn't answer"):
+            self.run_script()  # the fake mgrep never answers; it was started, though
+        self.assert_result(restarts=1, locked=True)
+
+    def test_stopped_service_is_left_alone_without_a_new_dictionary(self):
+        self.status = ("inactive", REFRESHED_EPOCH + 1)
+        self.run_script()
+        self.assert_result(restarts=0)
+
+    def test_service_never_started_since_boot(self):
+        self.status = ("inactive", None)
+        self.run_script()
+        self.assert_result(restarts=1)
 
     def test_failed_service_is_restarted_even_with_current_dictionary(self):
         self.status = ("failed", REFRESHED_EPOCH + 1)
