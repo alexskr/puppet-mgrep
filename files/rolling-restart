@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 import redis
 
@@ -67,12 +67,16 @@ def parse_stamp(value):
 def service_status(service):
     """(state, epoch seconds at which the service last began starting)"""
     out = subprocess.run(
-        ["systemctl", "show", service, "--timestamp=unix",
+        ["systemctl", "show", service, "--timestamp=us+utc",
          "-p", "ActiveState", "-p", "InactiveExitTimestamp"],
         check=True, capture_output=True, text=True).stdout
     props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-    started = props.get("InactiveExitTimestamp", "").lstrip("@")
-    return props.get("ActiveState"), float(started) if started else None
+    # systemd before 251 can't print epoch seconds
+    started = props.get("InactiveExitTimestamp")
+    if started in (None, "", "n/a"):
+        return props.get("ActiveState"), None
+    started = datetime.strptime(started, "%a %Y-%m-%d %H:%M:%S.%f UTC").replace(tzinfo=timezone.utc)
+    return props.get("ActiveState"), started.timestamp()
 
 
 def mgrep_answers(host, port, timeout=10):

@@ -179,8 +179,10 @@ class HelpersTest(unittest.TestCase):
 
     def test_service_status(self):
         for out, expected in {
-            "ActiveState=active\nInactiveExitTimestamp=@1798341715\n": ("active", 1798341715),
+            "ActiveState=active\nInactiveExitTimestamp=Sun 2026-12-27 03:21:55.500000 UTC\n":
+                ("active", 1798341715.5),
             "ActiveState=inactive\nInactiveExitTimestamp=\n": ("inactive", None),
+            "ActiveState=inactive\nInactiveExitTimestamp=n/a\n": ("inactive", None),  # systemd 249
         }.items():
             with mock.patch.object(rr.subprocess, "run", return_value=mock.Mock(stdout=out)):
                 self.assertEqual(rr.service_status("mgrep.service"), expected)
